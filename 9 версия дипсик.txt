@@ -1,0 +1,549 @@
+--======================================================================
+-- anomaly_body_tear_art.script
+-- ВЕРСИЯ 9
+--
+-- ЛОГИКА:
+--   НПС-человек ИЛИ монстр (живой ИЛИ мёртвый) в контакте
+--   с гравитационной аномалией  ->  спавн артефакта на его месте.
+--
+--   АКТЁР ИСКЛЮЧЁН ПОЛНОСТЬЮ (id 0 / db.actor / clsid 90).
+--   Артефактов у ног игрока больше не будет.
+--
+-- РЕЖИМЫ ПРОВЕРКИ:
+--   CFG.DRY_RUN = true   -> только пишет "CONTACT ..." в лог, НЕ спавнит.
+--                           Так проверяем, что зоны находятся.
+--   CFG.DRY_RUN = false  -> спавнит.
+--======================================================================
+
+local CFG = {
+    DEBUG               = true,    -- писать в лог
+    DRY_RUN             = false,   -- true = только лог, без создания артефактов
+    TICK_MS             = 500,     -- период проверки контактов, мс
+    ZONE_SCAN_CHUNK     = 4096,    -- id симуляции за один тик
+    MAX_ZONE_DIST       = 9.0,     -- радиус по XZ, м
+    MAX_ZONE_DY         = 5.0,     -- допуск по высоте, м
+    SPAWN_CHANCE        = 1.0,     -- 1.0 = всегда
+    MAX_SPAWNED         = 10,      -- максимум артефактов за загрузку
+    MIN_DIST_BETWEEN    = 3.0,     -- не спавнить ближе N м к уже заспавненному
+    ART_Y_OFFSET        = 0.35,    -- приподнять арт над землёй
+    STATS_MS            = 30000,   -- сводка в лог раз в 30 с
+    LOG_ZONE_SECTIONS   = true,    -- вывести все zone_* секции уровня
+    TEST_SPAWN_AT_START = false,   -- авто-спавн у актёра ВЫКЛЮЧЕН
+}
+
+--======================================================================
+--  ЛОГИ
+--======================================================================
+local function dbg(fmt, ...)
+    if not CFG.DEBUG then return end
+    local ok, msg = pcall(string.format, "[TEAR_ART9] " .. fmt, ...)
+    if not ok then msg = "[TEAR_ART9] " .. tostring(fmt) end
+    if log then pcall(log, msg) end
+end
+
+--======================================================================
+--  БЕЗОПАСНЫЙ ДОСТУП
+--======================================================================
+local function s_call(obj, method)
+    if not obj then return nil end
+    local ok, v = pcall(function() return obj[method](obj) end)
+    if ok then return v end
+    return nil
+end
+
+local function o_id(o)    return s_call(o, "id") end
+local function o_pos(o)   return s_call(o, "position") end
+local function o_clsid(o) return s_call(o, "clsid") end
+local function o_lvid(o)  return s_call(o, "level_vertex_id") end
+local function o_gvid(o)  return s_call(o, "game_vertex_id") end
+
+local function o_section(o)
+    if not o then return nil end
+    local ok, v = pcall(function() return o:section() end)
+    if ok and v then return v end
+    ok, v = pcall(function() return o:section_name() end)
+    if ok and v then return v end
+    return nil
+end
+
+local function o_alive(o)
+    if not o then return nil end
+    local ok, v = pcall(function() return o:alive() end)
+    if ok then return v and true or false end
+    return nil
+end
+
+--======================================================================
+--  КТО ЕСТЬ КТО  (актёр вырезан наглухо)
+--======================================================================
+local function is_actor(obj)
+    if not obj then return false end
+    if db and db.actor and obj == db.actor then return true end
+    if o_id(obj) == 0 then return true end
+    if o_clsid(obj) == 90 then return true end        -- clsid.actor
+    return false
+end
+
+local function is_creature_clsid(c)
+    if c == nil then return false end
+    if c >= 14 and c <= 38 then return true end        -- монстры, сталкеры, торговцы
+    if c >= 108 and c <= 124 then return true end      -- их серверные варианты
+    return false                                       -- 90 (actor) сюда НЕ входит
+end
+
+local function is_creature(obj)
+    if not obj then return false end
+    if is_actor(obj) then return false end             -- <<< главное исправление
+    if type(IsStalker) == "function" then
+        local ok, v = pcall(IsStalker, obj)
+        if ok and v then return true end
+    end
+    if type(IsMonster) == "function" then
+        local ok, v = pcall(IsMonster, obj)
+        if ok and v then return true end
+    end
+    return is_creature_clsid(o_clsid(obj))
+end
+
+--======================================================================
+--  КЛАССИФИКАЦИЯ ЗОН
+--======================================================================
+local ZONE_SECTIONS = {
+    ["zone_mine_gravitational_weak"]    = true,
+    ["zone_mine_gravitational_average"] = true,
+    ["zone_mine_gravitational_strong"]  = true,
+    ["zone_mine_gravitational_big"]     = true,
+    ["zone_gravi"]                      = true,
+    ["zone_gravi_zone"]                 = true,
+}
+
+local ZONE_KEYWORDS = { "gravitational", "gravi", "mincer", "voronka" }
+
+local GRAVI_CLSIDS = {}
+if clsid ~= nil then
+    local names = { "zone_mincer", "zone_mincer_s", "zone_galantine",
+                    "zone_galant_s", "zone_mosquito_bald", "zone_mbald_s" }
+    for i = 1, #names do
+        local c = clsid[names[i]]
+        if c ~= nil then GRAVI_CLSIDS[c] = true end
+    end
+end
+
+local function is_gravi_section(sec)
+    if not sec then return false end
+    local s = string.lower(tostring(sec))
+    if ZONE_SECTIONS[s] then return true end
+    for i = 1, #ZONE_KEYWORDS do
+        if string.find(s, ZONE_KEYWORDS[i], 1, true) then return true end
+    end
+    return false
+end
+
+-- ГЛОБАЛЬНАЯ (на случай вызова из xr_motivator)
+function is_gravi_zone(obj)
+    if not obj then return false end
+    if is_gravi_section(o_section(obj)) then return true end
+    local c = o_clsid(obj)
+    if c ~= nil and GRAVI_CLSIDS[c] then return true end
+    return false
+end
+
+--======================================================================
+--  КЕШ ЗОН
+--======================================================================
+local zones         = {}
+local zone_count    = 0
+local zone_sec_seen = {}
+local scan_id       = 0
+local scan_end      = false
+local art_list      = {}      -- секции af_*, реально существующие в сборке
+
+local function add_zone(id, sec, pos)
+    if not id or not pos then return end
+    local z = zones[id]
+    if z then
+        z.pos = pos
+        if sec then z.sec = sec end
+    else
+        zones[id] = { pos = pos, sec = sec }
+        zone_count = zone_count + 1
+        dbg("ZONE + id=%d sec=%s pos=(%.1f,%.1f,%.1f)", id, tostring(sec), pos.x, pos.y, pos.z)
+    end
+end
+
+local function scan_alife_step()
+    if scan_end then return end
+    local sim = (type(alife) == "function") and alife() or nil
+    if not sim then return end
+
+    local last = scan_id + CFG.ZONE_SCAN_CHUNK - 1
+    if last > 65535 then last = 65535 end
+
+    for id = scan_id, last do
+        local ok, se = pcall(function() return sim:object(id) end)
+        if ok and se then
+            local ok2, sec = pcall(function() return se:section_name() end)
+            if ok2 and sec then
+                local s = string.lower(tostring(sec))
+
+                if string.sub(s, 1, 3) == "af_" then
+                    art_list[sec] = true
+                end
+
+                if CFG.LOG_ZONE_SECTIONS and string.find(s, "zone", 1, true) then
+                    zone_sec_seen[s] = true
+                end
+
+                if is_gravi_section(s) then
+                    local ok3, pos = pcall(function() return se.position end)
+                    if ok3 and pos then add_zone(id, sec, pos) end
+                end
+            end
+        end
+    end
+
+    scan_id = last + 1
+    if scan_id > 65535 then
+        scan_end = true
+        dbg("ZONE SCAN FINISHED: gravi_zones=%d", zone_count)
+
+        local arts = {}
+        for sec in pairs(art_list) do arts[#arts + 1] = sec end
+        table.sort(arts)
+        art_list = arts
+        dbg("ARTE SECTIONS FOUND: %d", #arts)
+        for i = 1, (#arts > 15 and 15 or #arts) do dbg("  art: %s", arts[i]) end
+
+        if CFG.LOG_ZONE_SECTIONS then
+            local list = {}
+            for s in pairs(zone_sec_seen) do list[#list + 1] = s end
+            table.sort(list)
+            dbg("ZONE_* SECTIONS ON LEVEL: %d", #list)
+            for i = 1, (#list > 60 and 60 or #list) do dbg("  zone: %s", list[i]) end
+            if #list > 60 then dbg("  ... and %d more", #list - 60) end
+        end
+    end
+end
+
+local function register_online_zones()
+    if not db or not db.storage then return end
+    for id, st in pairs(db.storage) do
+        if type(id) == "number" then
+            local obj
+            if st then
+                local ok, v = pcall(function() return st.object end)
+                if ok then obj = v end
+            end
+            if obj then
+                local sec = o_section(obj)
+                if is_gravi_section(sec) then
+                    local pos = o_pos(obj)
+                    if pos then add_zone(id, sec, pos) end
+                end
+            end
+        end
+    end
+end
+
+local function near_zone(pos)
+    if not pos then return nil end
+    local maxd  = CFG.MAX_ZONE_DIST
+    local maxdy = CFG.MAX_ZONE_DY
+    local best, best_d, best_sec
+    for id, z in pairs(zones) do
+        local zp = z.pos
+        if zp then
+            local dx = pos.x - zp.x
+            local dy = pos.y - zp.y
+            if dx > -maxd and dx < maxd and dy > -maxdy and dy < maxdy then
+                local dz = pos.z - zp.z
+                if dz > -maxd and dz < maxd then
+                    local d = math.sqrt(dx * dx + dz * dz)
+                    if d <= maxd and (best_d == nil or d < best_d) then
+                        best, best_d, best_sec = id, d, z.sec
+                    end
+                end
+            end
+        end
+    end
+    return best, best_d, best_sec
+end
+
+--======================================================================
+--  СПАВН (с защитой от кучности)
+--======================================================================
+local spawned_total = 0
+local art_ok_section = nil
+local spawned_pos = {}
+
+local function gvid_from_lvid(lvid)
+    if not lvid then return nil end
+    local gg = (type(game_graph) == "function") and game_graph() or nil
+    if not gg then return nil end
+    local ok, vert = pcall(function() return gg:vertex(lvid) end)
+    if not ok or not vert then return nil end
+    local ok2, gvid = pcall(function() return vert:game_vertex_id() end)
+    if ok2 then return gvid end
+    return nil
+end
+
+local function too_close(pos)
+    local r2 = CFG.MIN_DIST_BETWEEN * CFG.MIN_DIST_BETWEEN
+    for i = 1, #spawned_pos do
+        local p = spawned_pos[i]
+        local dx, dy, dz = pos.x - p.x, pos.y - p.y, pos.z - p.z
+        if dx * dx + dy * dy + dz * dz < r2 then return true end
+    end
+    return false
+end
+
+local function try_create(section, pos, lvid, gvid)
+    local sim = (type(alife) == "function") and alife() or nil
+    if not sim then return nil end
+    local ok, res = pcall(function() return sim:create(section, pos, lvid, gvid) end)
+    if ok and res ~= nil then return res end
+    return nil
+end
+
+local function spawn_artefact(pos, lvid, gvid, tag)
+    if not pos then return false end
+
+    if CFG.DRY_RUN then
+        dbg("SPAWN SKIP: DRY_RUN (артефакт не создан) [%s]", tostring(tag))
+        return false
+    end
+    if spawned_total >= CFG.MAX_SPAWNED then
+        dbg("SPAWN SKIP: limit %d", CFG.MAX_SPAWNED)
+        return false
+    end
+    if too_close(pos) then
+        dbg("SPAWN SKIP: ближе %.1f м к уже заспавненному", CFG.MIN_DIST_BETWEEN)
+        return false
+    end
+
+    if not lvid then
+        local ok, v = pcall(function() return level.vertex_id(pos) end)
+        if ok then lvid = v end
+    end
+    if not gvid then gvid = gvid_from_lvid(lvid) end
+    if not lvid or not gvid then
+        dbg("SPAWN FAIL: lvid/gvid missing (lvid=%s gvid=%s)", tostring(lvid), tostring(gvid))
+        return false
+    end
+
+    local p = vector():set(pos.x, pos.y + CFG.ART_Y_OFFSET, pos.z)
+
+    local list
+    if art_ok_section then
+        list = { art_ok_section }
+    else
+        list = {}
+        for i = 1, #art_list do list[#list + 1] = art_list[i] end
+        if #list == 0 then
+            for _, s in ipairs({ "af_gravi", "af_medusa", "af_vyvert", "af_gold_fish" }) do
+                list[#list + 1] = s
+            end
+        end
+    end
+
+    for i = 1, #list do
+        local res = try_create(list[i], p, lvid, gvid)
+        if res ~= nil then
+            art_ok_section = list[i]
+            spawned_total = spawned_total + 1
+            spawned_pos[#spawned_pos + 1] = pos
+            local rid
+            local ok, v = pcall(function() return res.id end)
+            if ok then rid = v end
+            dbg("SPAWN OK [%s] section=%s id=%s total=%d",
+                tostring(tag), list[i], tostring(rid), spawned_total)
+            return true
+        end
+    end
+
+    dbg("SPAWN FAIL [%s]: ни одна секция артефакта не подошла", tostring(tag))
+    return false
+end
+
+--======================================================================
+--  КОНТАКТ "НПС/МОНСТР + АНОМАЛИЯ"
+--======================================================================
+local done = {}   -- [obj_id] = true, по одному артефакту на существо за загрузку
+
+local function try_spawn_for(obj, tag)
+    if not obj then return false end
+    if is_actor(obj) then return false end                 -- страховка
+    if not is_creature(obj) then return false end
+
+    local id = o_id(obj)
+    if id == nil or id == 0 or done[id] then return false end
+
+    local pos = o_pos(obj)
+    if not pos then return false end
+
+    local zid, dist, zsec = near_zone(pos)
+    if not zid then return false end
+
+    done[id] = true
+    dbg("CONTACT [%s] id=%d sec=%s alive=%s zone=%s dist=%.2f",
+        tostring(tag), id, tostring(o_section(obj)),
+        tostring(o_alive(obj)), tostring(zsec), dist)
+
+    if math.random() > CFG.SPAWN_CHANCE then
+        dbg("SPAWN SKIP: chance")
+        return false
+    end
+
+    return spawn_artefact(pos, o_lvid(obj), o_gvid(obj), tag)
+end
+
+local function scan_contacts()
+    if not db or not db.storage then return end
+    for id, st in pairs(db.storage) do
+        if type(id) == "number" and id ~= 0 and not done[id] then
+            local obj
+            if st then
+                local ok, v = pcall(function() return st.object end)
+                if ok then obj = v end
+            end
+            if obj and is_creature(obj) then
+                try_spawn_for(obj, "online")
+            end
+        end
+    end
+end
+
+--======================================================================
+--  КОЛБЭК СМЕРТИ (необязателен, но полезен)
+--======================================================================
+local function on_death(victim, who)
+    if is_actor(victim) then return end
+    try_spawn_for(victim, "death")
+end
+
+--======================================================================
+--  РУЧНОЙ ТЕСТ (сам НЕ запускается)
+--======================================================================
+local function test_spawn_at_actor()
+    local act = db and db.actor or nil
+    if not act then
+        dbg("TEST SPAWN: актёр не найден")
+        return
+    end
+    local pos = act:position()
+    dbg("TEST SPAWN у актёра (%.1f,%.1f,%.1f)", pos.x, pos.y, pos.z)
+    spawned_total = 0           -- даём тесту пройти лимит
+    spawned_pos = {}
+    spawn_artefact(pos, act:level_vertex_id(), act:game_vertex_id(), "manual_test")
+end
+
+--======================================================================
+--  ТАКТ
+--======================================================================
+local next_tick     = 0
+local start_tg      = nil
+local next_stats_tg = 0
+local test_done     = false
+
+local function tick()
+    local now = time_global()
+    if start_tg == nil then start_tg = now end
+    if now < next_tick then return end
+    next_tick = now + CFG.TICK_MS
+
+    scan_alife_step()
+    register_online_zones()
+    scan_contacts()
+
+    if now >= next_stats_tg then
+        next_stats_tg = now + CFG.STATS_MS
+        dbg("STATS zones=%d spawned=%d done=%d dry_run=%s",
+            zone_count, spawned_total, (function()
+                local n = 0; for _ in pairs(done) do n = n + 1 end; return n
+            end)(), tostring(CFG.DRY_RUN))
+    end
+
+    if CFG.TEST_SPAWN_AT_START and not test_done and (now - start_tg) >= 5000 then
+        test_done = true
+        test_spawn_at_actor()
+    end
+end
+
+function update(delta)
+    tick()
+end
+
+--======================================================================
+--  РЕГИСТРАЦИЯ
+--======================================================================
+local _cb_registered  = false
+local _upd_registered = false
+
+local function register_callbacks()
+    if _cb_registered then return end
+    if type(RegisterScriptCallback) ~= "function" then
+        dbg("WARNING: RegisterScriptCallback недоступен")
+        return
+    end
+    local ok1 = pcall(RegisterScriptCallback, "npc_on_death_callback",     on_death)
+    local ok2 = pcall(RegisterScriptCallback, "monster_on_death_callback", on_death)
+    dbg("death callbacks: npc=%s monster=%s", tostring(ok1), tostring(ok2))
+    _cb_registered = true
+end
+
+local function register_updates()
+    if _upd_registered then return end
+    local ok = false
+    if level and type(level.add_call) == "function" then
+        ok = pcall(function() level.add_call(function() return true end, tick) end)
+        dbg("level.add_call -> %s", tostring(ok))
+    end
+    if type(RegisterScriptCallback) == "function" then
+        local ok2 = pcall(RegisterScriptCallback, "actor_on_update", tick)
+        dbg("actor_on_update -> %s", tostring(ok2))
+    end
+    if not ok then
+        dbg("WARNING: периодика не повешена, работает только update()")
+    end
+    _upd_registered = true
+end
+
+--======================================================================
+--  ТОЧКИ ВХОДА
+--======================================================================
+function on_game_start()
+    zones            = {}
+    zone_count       = 0
+    zone_sec_seen    = {}
+    scan_id          = 0
+    scan_end         = false
+    art_list         = {}
+    done             = {}
+    spawned_total    = 0
+    spawned_pos      = {}
+    art_ok_section   = nil
+    next_tick        = 0
+    next_stats_tg    = 0
+    start_tg         = nil
+    test_done        = false
+
+    register_callbacks()
+    register_updates()
+
+    dbg("========== V9 START ==========")
+    dbg("level=%s dry_run=%s", (level and type(level.name) == "function")
+        and tostring(level.name()) or "?", tostring(CFG.DRY_RUN))
+end
+
+function on_game_load()
+    on_game_start()
+end
+
+function save_state(m_data) end
+function load_state(m_data) end
+
+-- вызов вручную, если когда-нибудь понадобится проверить create():
+--   anomaly_body_tear_art.test_spawn()
+function test_spawn()
+    test_spawn_at_actor()
+end
